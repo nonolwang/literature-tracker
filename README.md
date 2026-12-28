@@ -101,4 +101,4 @@ python3 literature-tracker/scripts/send_digest.py \
 
 ## 原创声明
 
-本项目为 **100% 原创**作品：全部代码、技能说明与文档均由项目作者（在玻尔 SciMaster 智能体辅助下）原创完成，未复制任何第三方项目的代码或文档。
+本项目为 **100% 原创**作品：全部代码、技能说明与文档均由项目作者（在玻尔 SciMaster 智能体辅助下）原创完成，未复制任何第三方项目的代码或文档。本项目以 [MIT License](LICENSE) 开源。

@@ -285,32 +285,58 @@ def main():
         log("错误：没有检索关键词也没有 RSS 期刊源")
         return 1
 
-    since = args.since
+    # ---- 状态：分来源记录抓取水位，单源失败不推进该源的时间戳，避免静默漏抓 ----
     state = {}
-    if not since and args.state:
+    if args.state:
         try:
             state = load_json(args.state)
-            since = state.get("last_fetch")
         except Exception:
             state = {}
-    if not since:
-        since = (datetime.now() - timedelta(days=args.days)).strftime("%Y-%m-%d")
-    log("抓取起始日期: %s" % since)
+    per_source = state.setdefault("sources", {}) if isinstance(state.get("sources", {}), dict) else {}
+    state["sources"] = per_source
+    fallback_since = args.since or state.get("last_fetch") \
+        or (datetime.now() - timedelta(days=args.days)).strftime("%Y-%m-%d")
 
+    def source_since(key):
+        if args.since:  # 显式 --since 对所有来源生效
+            return args.since
+        info = per_source.get(key, {})
+        # 失败时记录的起始日期优先：补抓从最初失败的窗口开始，不丢时间窗
+        return info.get("pending_since") or info.get("last_fetch") or fallback_since
+
+    today = datetime.now().strftime("%Y-%m-%d")
     enabled = {s.strip() for s in args.sources.split(",")}
     all_records, any_ok = [], False
 
+    def run_source(key, fetch_fn):
+        """运行单个来源；成功才推进该源水位并记数。返回 (records, ok)。"""
+        since_k = source_since(key)
+        recs, ok = fetch_fn(since_k)
+        info = per_source.setdefault(key, {})
+        info["runs"] = info.get("runs", 0) + 1
+        if ok:
+            info["last_fetch"] = today
+            info["last_count"] = len(recs)
+            info["last_status"] = "ok"
+            info.pop("pending_since", None)
+        else:
+            info["last_status"] = "failed"
+            info.setdefault("pending_since", since_k)  # 保留最早的待补抓起点
+            log("警告：来源 %s 失败，其时间水位保持为 %s，下次将补抓该时间窗" % (key, info["pending_since"]))
+        return recs, ok
+
     if "openalex" in enabled and keywords:
-        recs, ok = fetch_openalex(keywords, since, args.limit, mailto)
+        recs, ok = run_source("openalex", lambda s: fetch_openalex(keywords, s, args.limit, mailto))
         all_records.extend(recs)
         any_ok = any_ok or ok
     if "arxiv" in enabled and keywords:
-        recs, ok = fetch_arxiv(keywords, since, arxiv_cats, args.limit)
+        recs, ok = run_source("arxiv", lambda s: fetch_arxiv(keywords, s, arxiv_cats, args.limit))
         all_records.extend(recs)
         any_ok = any_ok or ok
     if "rss" in enabled:
         for j in rss_journals:
-            recs, ok = fetch_rss(j["name"], j["rss"], since)
+            key = "rss:%s" % j["name"]
+            recs, ok = run_source(key, lambda s, j=j: fetch_rss(j["name"], j["rss"], s))
             for r in recs:
                 r["journal_tier"] = j.get("tier", "")
             all_records.extend(recs)
@@ -326,9 +352,14 @@ def main():
     log("共 %d 条（去重后），写入 %s" % (len(all_records), args.output))
 
     if any_ok and args.state:
-        state["last_fetch"] = datetime.now().strftime("%Y-%m-%d")
+        # 全局水位 = 各来源水位的最小值（安全线：任何来源都不越过它漏抓）
+        watermarks = [v["last_fetch"] for v in per_source.values() if v.get("last_fetch")]
+        if watermarks:
+            state["last_fetch"] = min(watermarks)
         state["last_run"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         state["last_count"] = len(all_records)
+        state["total_runs"] = state.get("total_runs", 0) + 1
+        state["last_failed"] = sorted(k for k, v in per_source.items() if v.get("last_status") == "failed")
         with open(args.state, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
 

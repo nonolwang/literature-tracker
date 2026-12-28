@@ -54,11 +54,18 @@ def md_to_html(md):
     return "\n".join(html_parts)
 
 
+def as_text(value):
+    """authors 等字段可能是字符串或列表，统一转成字符串。"""
+    if isinstance(value, list):
+        return "; ".join(str(v) for v in value)
+    return str(value or "")
+
+
 def papers_to_html(records, top_n):
     groups = {}
     for r in records[:top_n]:
         names = r.get("topic_names") or ["未分类"]
-        groups.setdefault(" / ".join(names), []).append(r)
+        groups.setdefault(" / ".join(as_text(n) for n in names), []).append(r)
     parts = []
     for topic, papers in groups.items():
         parts.append('<h2 style="color:#4a7c3a;font-size:18px;">%s（%d 篇）</h2>' % (escape(topic), len(papers)))
@@ -70,11 +77,11 @@ def papers_to_html(records, top_n):
                 '<p style="margin:0;color:#666;font-size:13px;">%s ｜ %s ｜ %s</p>'
                 "%s</div>"
                 % (
-                    link, escape(p.get("title", "")),
-                    escape(p.get("authors", "")[:120]), escape(p.get("journal", "")),
-                    escape(p.get("published_date", "")),
+                    link, escape(as_text(p.get("title"))),
+                    escape(as_text(p.get("authors"))[:120]), escape(as_text(p.get("journal"))),
+                    escape(as_text(p.get("published_date"))),
                     ('<p style="margin:6px 0 0 0;color:#555;font-size:13px;">%s</p>'
-                     % escape(p["note"])) if p.get("note") else "",
+                     % escape(as_text(p["note"]))) if p.get("note") else "",
                 )
             )
     return "\n".join(parts)
@@ -100,6 +107,7 @@ def main():
     ap.add_argument("--to", help="覆盖收件人（逗号分隔，默认取 config email.to）")
     ap.add_argument("--top", type=int, default=15, help="JSONL 输入时最多推送条数（默认 15）")
     ap.add_argument("--dry-run", action="store_true", help="只预览不发送")
+    ap.add_argument("--out-html", help="把生成的 HTML 简报写入该文件（dry-run 和正式发送均可用）")
     args = ap.parse_args()
 
     try:
@@ -125,7 +133,7 @@ def main():
             print("输入为空，没有可推送的条目", file=sys.stderr)
             return 1
         body = papers_to_html(records, args.top)
-        plain = "\n".join("%s | %s | %s" % (r.get("title", ""), r.get("journal", ""), r.get("url", ""))
+        plain = "\n".join("%s | %s | %s" % (as_text(r.get("title")), as_text(r.get("journal")), as_text(r.get("url")))
                           for r in records[:args.top])
     else:
         try:
@@ -141,13 +149,23 @@ def main():
     recipients = [r.strip() for r in args.to.split(",")] if args.to else email_cfg.get("to", [])
     recipients = [r for r in recipients if r]
 
+    if args.out_html:
+        try:
+            with open(args.out_html, "w", encoding="utf-8") as f:
+                f.write(html)
+            print("HTML 简报已写入: %s" % args.out_html)
+        except Exception as e:
+            print("HTML 写入失败: %s" % e, file=sys.stderr)
+            return 1
+
     if args.dry_run:
         print("=== DRY RUN ===")
         print("主题: %s" % args.subject)
         print("收件人: %s" % (", ".join(recipients) or "（未配置）"))
         print("HTML 长度: %d 字符" % len(html))
-        print("--- 内容预览（前 600 字符） ---")
-        print(re.sub(r"<[^>]+>", " ", html)[:600])
+        if not args.out_html:
+            print("--- 内容预览（前 600 字符） ---")
+            print(re.sub(r"<[^>]+>", " ", html)[:600])
         return 0
 
     if not recipients:

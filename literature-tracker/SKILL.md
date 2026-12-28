@@ -33,7 +33,10 @@ description: 面向所有学科的个人文献追踪助手：根据用户给出�
 
 ## 初始化细节（模式 A：建库）
 
-1. 确认四件事：研究方向（或种子文献清单）、想追踪的来源（默认 OpenAlex + arXiv 全库关键词检索；用户也可给定期刊 RSS 地址）、邮箱（可选）、项目目录位置。
+**先扫描，再行动，最后才提问。** 这是硬性顺序，避免空转和零交付：
+
+0. **先扫描工作区**：开始任何提问前，先查看当前工作区/用户项目目录中是否已有可用材料——参考文献列表、BibTeX（.bib）、已有 JSONL 清单、题录文本、研究方向说明文档等。有就直接利用，不要问用户已经给过的东西。
+1. **能推断就不问**：研究方向、来源范围、项目目录能从现有材料和上下文推断的，直接采用合理默认（OpenAlex + arXiv 全库检索、当前工作区下的新目录），**先产出第一版成果（建库清单 + 配置 + 词表）再请用户确认**，不要在一开始连环提问或停步等待。只有确实无法获得且影响后续行动的信息（如推送所需邮箱和 SMTP 授权码）才需要问，且集中在一次问完；用户暂不提供的功能先跳过，其余流程照常走完——任何情况下都不允许"零文件交付"就结束。
    - **要邮件推送就必须有 SMTP 授权码，而不是邮箱登录密码**。QQ、163 等邮箱不允许用登录密码走 SMTP，必须在网页端单独开启并生成授权码：QQ 邮箱在"设置 → 账号 → POP3/SMTP 服务 → 生成授权码"，163 邮箱在"设置 → POP3/SMTP/IMAP"（各邮箱的详细参数见 `references/push-setup.md`）。授权码只放入环境变量（如 `QQ_SMTP_AUTH_CODE`），不写入任何文件；配置文件中 `password_env` 记录的是环境变量名而非授权码本身。用户暂时没有授权码就先跳过推送功能，其余功能不受影响。
 2. 把 `assets/tracker_config.template.json` 复制为项目目录的 `tracker_config.json` 并填入用户配置；**根据用户的研究方向新写** `topics.json` 主题词表（5–10 个主题，各配中英文关键词，格式参照 `assets/examples/ag-econ-topics.json`）。
 3. 用户给了种子文献：逐条用 paper_search 或 Crossref 核实元数据后写入 `reading_list.jsonl`；只给了方向：先跑模式 B（`--days 30`）做首次建库。
@@ -48,7 +51,7 @@ python3 <技能目录>/scripts/classify_papers.py --input <项目目录>/new_pap
     --topics <项目目录>/topics.json --output <项目目录>/new_classified.jsonl
 ```
 
-- `--state` 自动从上次抓取日期增量抓取并回写；首次运行用 `--days 30`。
+- `--state` 按**分来源水位**增量抓取：每个来源（openalex / arxiv / 每个 RSS 期刊）单独记录 last_fetch，某来源失败时其水位不推进，下次自动补抓该时间窗，不会静默漏抓；首次运行用 `--days 30`。日志中出现"来源 X 失败"时告知用户该源会在下次补抓。
 - 分类后由智能体读新增条目的标题与摘要，按与用户方向的相关性排序、剔除明显不相关的（给出理由），再按 doi/url/标题去重后追加进 `reading_list.jsonl`。
 - 中文文献：用 paper_search 的中文语料（zh）按主题检索补充；知网/万方无公开 API，用户看到的文献可给题录按同一 JSONL 格式手动录入。
 
@@ -60,7 +63,8 @@ python3 <技能目录>/scripts/classify_papers.py --input <项目目录>/new_pap
 
 ```bash
 python3 <技能目录>/scripts/send_digest.py --config <项目目录>/tracker_config.json \
-    --input <项目目录>/new_classified.jsonl --subject "文献简报 $(date +%F)" --dry-run
+    --input <项目目录>/new_classified.jsonl --subject "文献简报 $(date +%F)" \
+    --out-html <项目目录>/digest.html --dry-run
 ```
 
 - 发送前确认环境变量中的 **SMTP 授权码**已就绪（QQ/163 邮箱用登录密码会直接被服务器拒绝，必须是网页端生成的授权码，获取方法见 `references/push-setup.md`）；缺失时引导用户生成，不要尝试用登录密码代替。
