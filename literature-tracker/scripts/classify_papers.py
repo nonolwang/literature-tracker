@@ -35,6 +35,7 @@ def main():
     ap.add_argument("--output", required=True, help="输出 JSONL")
     ap.add_argument("--topics", required=True, help="topics.json 主题词表")
     ap.add_argument("--require-match", action="store_true", help="只保留至少匹配一个主题的条目")
+    ap.add_argument("--score", action="store_true", help="附加确定性相关性打分 relevance_score 并按分数降序输出")
     args = ap.parse_args()
 
     try:
@@ -48,9 +49,27 @@ def main():
     if records is None:
         return 1
 
+    tier_pts = {"A+": 5, "A": 4, "B+": 3, "B": 2, "WP": 1}
+
+    def relevance(r, title_text, abs_text, matched):
+        """确定性相关性预打分：主题词命中 + 期刊层级 + 被引量，供智能体优先复核高分条目。"""
+        hits = 0
+        for tid in matched:
+            for kw in topics[tid].get("keywords_en", []) + topics[tid].get("keywords_cn", []):
+                kw = kw.lower()
+                hits += 2 * title_text.count(kw) + abs_text.count(kw)
+        cites = r.get("cited_by_count") or 0
+        try:
+            cite_pts = min(5, int(cites) // 10)
+        except (TypeError, ValueError):
+            cite_pts = 0
+        return hits + tier_pts.get(r.get("journal_tier", ""), 0) + cite_pts
+
     kept, dropped, counts = [], 0, Counter()
     for r in records:
-        text = ("%s %s" % (r.get("title", ""), r.get("abstract", ""))).lower()
+        title_text = str(r.get("title") or "").lower()
+        abs_text = str(r.get("abstract") or "").lower()
+        text = "%s %s" % (title_text, abs_text)
         matched = []
         for tid, info in topics.items():
             kws = info.get("keywords_en", []) + info.get("keywords_cn", [])
@@ -61,9 +80,14 @@ def main():
             continue
         r["topics"] = matched
         r["topic_names"] = [topics[t].get("name_cn", t) for t in matched]
+        if args.score:
+            r["relevance_score"] = relevance(r, title_text, abs_text, matched)
         for t in matched:
             counts[t] += 1
         kept.append(r)
+
+    if args.score:
+        kept.sort(key=lambda r: -r["relevance_score"])
 
     with open(args.output, "w", encoding="utf-8") as f:
         for r in kept:

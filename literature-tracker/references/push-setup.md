@@ -31,6 +31,7 @@ SKILL=/path/to/skills/literature-tracker
 export QQ_SMTP_AUTH_CODE='你的授权码'   # 或从钥匙串读取
 python3 "$SKILL/scripts/fetch_papers.py" --config "$PROJ/tracker_config.json" \
     --state "$PROJ/tracker_state.json" --output "$PROJ/new_papers.jsonl"
+# 如需引用追踪（查库中核心文献的新引用），加 --sources openalex,arxiv,rss,citations
 python3 "$SKILL/scripts/classify_papers.py" --input "$PROJ/new_papers.jsonl" \
     --topics "$PROJ/topics.json" --require-match --output "$PROJ/new_classified.jsonl"
 # 没有匹配条目时 classify 输出为空文件，发送前检查

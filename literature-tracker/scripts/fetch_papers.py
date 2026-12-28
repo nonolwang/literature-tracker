@@ -11,6 +11,7 @@
 import argparse
 import email.utils
 import json
+import os
 import re
 import sys
 import time
@@ -93,6 +94,75 @@ def fetch_openalex(keywords, since, per_kw_limit, mailto=""):
         log("openalex [%s]: %d 条" % (kw, len(data.get("results", []))))
         time.sleep(0.3)
     return records, ok
+
+
+def openalex_get(url, mailto=""):
+    """带重试的 OpenAlex GET；429/5xx 指数退避。返回 dict 或 None。"""
+    if mailto and "mailto=" not in url:
+        url += ("&" if "?" in url else "?") + "mailto=" + urllib.parse.quote(mailto)
+    for attempt in range(4):
+        try:
+            return json.loads(http_get(url).decode("utf-8"))
+        except Exception as e:
+            wait = 5 * (attempt + 1)
+            log("openalex 请求失败（%ds 后重试）: %s" % (wait, e))
+            time.sleep(wait)
+    return None
+
+
+def fetch_citations(seeds, since, per_seed_limit, mailto=""):
+    """引用追踪：查种子文献自 since 以来的新引用（OpenAlex cited-by）。
+
+    seeds: 文献库记录列表（需含 doi 或 OpenAlex url）。比关键词检索精度更高——
+    关键词漏掉的相关文献，往往会引用你已有的核心文献。
+    """
+    records, ok, queried = [], False, 0
+    for seed in seeds:
+        ref = seed.get("doi") or seed.get("url") or ""
+        if not ref:
+            continue
+        if "openalex.org/" in ref:
+            work_id = ref.rstrip("/").split("/")[-1]
+        else:
+            doi_url = "https://api.openalex.org/works/doi:%s" % urllib.parse.quote(ref, safe="")
+            data = openalex_get(doi_url, mailto)
+            time.sleep(0.3)
+            if not data or not data.get("id"):
+                log("citations: 无法解析 DOI %s" % ref[:60])
+                continue
+            work_id = data["id"].rstrip("/").split("/")[-1]
+        params = {
+            "filter": "cites:%s,from_publication_date:%s" % (work_id, since),
+            "per-page": min(per_seed_limit, 50),
+            "sort": "publication_date:desc",
+            "select": "id,doi,title,publication_date,authorships,primary_location,abstract_inverted_index,cited_by_count",
+        }
+        url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
+        data = openalex_get(url, mailto)
+        queried += 1
+        if data is None:
+            continue
+        ok = True
+        for w in data.get("results", []):
+            loc = w.get("primary_location") or {}
+            src = loc.get("source") or {}
+            records.append({
+                "title": (w.get("title") or "").strip(),
+                "authors": "; ".join((a.get("author") or {}).get("display_name", "")
+                                     for a in w.get("authorships", [])),
+                "journal": src.get("display_name") or "",
+                "published_date": w.get("publication_date") or "",
+                "doi": (w.get("doi") or "").replace("https://doi.org/", ""),
+                "url": loc.get("landing_page_url") or w.get("id") or "",
+                "abstract": reconstruct_abstract(w.get("abstract_inverted_index")),
+                "cited_by_count": w.get("cited_by_count", 0),
+                "source": "citation",
+                "matched_query": "引用了《%s》" % (seed.get("title") or "")[:60],
+            })
+        time.sleep(0.3)
+    log("citations: 追踪 %d 篇种子文献，抓回 %d 条新引用" % (queried, len(records)))
+    # 至少成功跑通一个 API 查询才算 ok；全失败则保留水位待补抓
+    return records, ok or (queried == 0)
 
 
 # ---------- arXiv ----------
@@ -255,6 +325,8 @@ def main():
     ap.add_argument("--limit", type=int, default=25, help="每个关键词每个来源的最大条数（默认 25）")
     ap.add_argument("--sources", default="openalex,arxiv,rss", help="启用来源，逗号分隔")
     ap.add_argument("--journals", help="journal_sources.json 路径（覆盖 config 中的路径）")
+    ap.add_argument("--reading-list", help="文献库 JSONL 路径（启用 citations 来源时作为种子文献）")
+    ap.add_argument("--cite-limit", type=int, default=20, help="引用追踪的种子文献上限（默认 20）")
     ap.add_argument("--output", required=True, help="输出 JSONL 路径")
     args = ap.parse_args()
 
@@ -269,6 +341,9 @@ def main():
         keywords = interests.get("keywords", [])
         arxiv_cats = interests.get("arxiv_categories", DEFAULT_ARXIV_CATEGORIES)
         mailto = cfg.get("email", {}).get("from_addr", "")
+        if not args.reading_list and cfg.get("storage", {}).get("reading_list"):
+            rl = cfg["storage"]["reading_list"]
+            args.reading_list = rl if os.path.isabs(rl) else os.path.join(os.path.dirname(os.path.abspath(args.config)), rl)
         js_path = args.journals or interests.get("journal_sources_file")
         if js_path and interests.get("use_journal_rss", True):
             try:
@@ -281,7 +356,8 @@ def main():
                 log("期刊源文件读取失败（跳过 RSS）: %s" % e)
     if args.keywords:
         keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
-    if not keywords and not rss_journals:
+    enabled = {s.strip() for s in args.sources.split(",")}
+    if not keywords and not rss_journals and "citations" not in enabled:
         log("错误：没有检索关键词也没有 RSS 期刊源")
         return 1
 
@@ -305,7 +381,6 @@ def main():
         return info.get("pending_since") or info.get("last_fetch") or fallback_since
 
     today = datetime.now().strftime("%Y-%m-%d")
-    enabled = {s.strip() for s in args.sources.split(",")}
     all_records, any_ok = [], False
 
     def run_source(key, fetch_fn):
@@ -333,6 +408,19 @@ def main():
         recs, ok = run_source("arxiv", lambda s: fetch_arxiv(keywords, s, arxiv_cats, args.limit))
         all_records.extend(recs)
         any_ok = any_ok or ok
+    if "citations" in enabled:
+        seeds = []
+        if args.reading_list and os.path.exists(args.reading_list):
+            with open(args.reading_list, "r", encoding="utf-8") as f:
+                seeds = [json.loads(l) for l in f if l.strip()][:args.cite_limit]
+        elif args.reading_list:
+            log("citations: 文献库文件不存在 %s（跳过）" % args.reading_list)
+        if seeds:
+            recs, ok = run_source("citations", lambda s: fetch_citations(seeds, s, args.limit, mailto))
+            all_records.extend(recs)
+            any_ok = any_ok or ok
+        else:
+            log("citations: 无种子文献（文献库为空或未配置），跳过")
     if "rss" in enabled:
         for j in rss_journals:
             key = "rss:%s" % j["name"]
